@@ -33,7 +33,13 @@ FAKE = textwrap.dedent('''\
         elif args[0] == "create":
             st.setdefault("sandboxes", []).append(args[args.index("--name") + 1]); save()
         elif args[0] == "exec":
+            if "login" in args:  # grok login --device-auth
+                st["logged_in"] = True; save(); sys.exit(0)
             sys.exit(0 if st.get("logged_in") else 1)
+        elif args[:2] == ["secret", "ls"]:
+            print("SERVICE  SCOPE\\n" + "\\n".join(s + "  (global)" for s in st.get("secrets", [])))
+        elif args[:2] == ["secret", "set"]:
+            st.setdefault("secrets", []).append(args[2]); save()
         elif args[0] == "run":
             st["logged_in"] = True; save()
         elif args[:2] == ["policy", "ls"]:  # like sbx 0.54: the resources only with --wide
@@ -320,6 +326,64 @@ def test_no_skills_dir_keeps_sbx_default(fakes, monkeypatch, tmp_path):
     create = next(c for c in fakes.calls("sbx") if c[1] == "create")
     assert "--skills" not in create
     assert cli.main(["init", "claude", "--skills-dir", str(tmp_path / "s")]) == 1  # sandbox made without it
+
+
+def tty(monkeypatch):
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+
+
+def test_grok_with_an_api_key(fakes, capsys, monkeypatch):
+    tty(monkeypatch)
+    assert cli.main(["init", "grok", LINK]) == 0
+    sbx = fakes.calls("sbx")
+    conf = json.load(open(cli.conf_path("grok")))
+    assert conf["auth"] == "api" and conf["sandbox"] == "briefling-grok"
+    # the key is stored on the host before the sandbox exists (sbx asks for the kit's consent at create)
+    assert sbx.index(["sbx", "secret", "set", "xai"]) < next(i for i, c in enumerate(sbx) if c[1] == "create")
+    hist = os.path.join(cli.agent_dir("grok"), "grok-sessions")
+    kit = os.path.join(os.path.dirname(cli.__file__), "kits", "grok")
+    assert ["sbx", "create", "--name", "briefling-grok", "--mount", f"{hist}:/home/agent/.grok/sessions",
+            kit, conf["workspace"]] in sbx
+    assert os.path.exists(os.path.join(kit, "grok.yaml")) and os.path.exists(os.path.join(kit, "grok.dockerfile"))
+    assert os.stat(hist).st_mode & 0o077 == 0
+    assert not any(c[1] in ("run", "exec") and "login" in c for c in sbx)  # no login with a key
+    bridge = fakes.calls("briefling-acp")[0]
+    assert bridge[-9:] == ["--", str(fakes.dir / "bin" / "sbx"), "exec", "-i", "briefling-grok",
+                           "grok", "agent", "--always-approve", "stdio"]
+    # again: the key is not asked twice
+    n = len(fakes.calls())
+    assert cli.main(["init", "grok", "--name", "grok"]) == 0
+    assert not any(c[1:3] == ["secret", "set"] for c in fakes.calls()[n:])
+
+
+def test_grok_with_login(fakes, monkeypatch):
+    tty(monkeypatch)
+    assert cli.main(["init", "grok", LINK, "--login"]) == 0
+    sbx = fakes.calls("sbx")
+    assert ["sbx", "exec", "-it", "briefling-grok", "grok", "login", "--device-auth"] in sbx
+    assert not any(c[1:2] == ["secret"] for c in sbx)
+    assert json.load(open(cli.conf_path("grok")))["auth"] == "login"
+
+
+def test_grok_without_a_terminal_and_no_key(fakes, capsys):
+    assert cli.main(["init", "grok", LINK]) == 1
+    assert "sbx secret set xai" in capsys.readouterr().err
+    assert not any(c[1] == "create" for c in fakes.calls("sbx"))
+
+
+def test_login_flag_is_for_grok_only(fakes, capsys):
+    assert cli.main(["init", "claude", LINK, "--login"]) == 1
+    assert "--login" in capsys.readouterr().err
+
+
+def test_grok_kit_pins_its_binary():
+    kit = os.path.join(os.path.dirname(cli.__file__), "kits", "grok")
+    df = open(os.path.join(kit, "grok.dockerfile")).read()
+    assert "@sha256:" in df.split("FROM", 1)[1].splitlines()[0]  # base image by digest
+    assert df.count("sha256sum -c") == 1 and len(__import__("re").findall(r"sum=[0-9a-f]{64}", df)) == 2
+    y = open(os.path.join(kit, "grok.yaml")).read()
+    assert "service: xai" in y and "proxyManaged: true" in y and "kind: workload" in y
 
 
 def test_launchd_start_waits_for_bootout_and_retries(tmp_path, monkeypatch):

@@ -1,13 +1,13 @@
 # briefling-agent
 
-A coding agent (Claude Code) in a [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) microVM, connected to a
+A coding agent (Claude Code or Grok Build) in a [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) microVM, connected to a
 briefling space, in one command. The agent runs inside the sandbox and only sees its working folder; the
 [ACP bridge](https://github.com/briefling/acp-bridge) runs on your machine as a user service and relays the messages of
 the space's trusted humans.
 
 ```sh
-uv tool install git+https://github.com/briefling/agent@v0.2.1   # or: pipx install git+https://github.com/briefling/agent@v0.2.1
-briefling-agent init claude "<invitation link>"
+uv tool install git+https://github.com/briefling/agent@v0.3.0   # or: pipx install git+https://github.com/briefling/agent@v0.3.0
+briefling-agent init claude "<invitation link>"   # or: briefling-agent init grok "<invitation link>"
 ```
 
 The link comes from an admin of the space: space settings, **Invite an agent**, the agent's name (e.g. `claude`),
@@ -21,7 +21,8 @@ The link comes from an admin of the space: space settings, **Invite an agent**, 
   - Ubuntu: `curl -fsSL https://get.docker.com | sudo REPO_ONLY=1 sh && sudo apt install docker-sbx`
 - **uv** (recommended, it brings its own Python) or **pipx**: the bridge is installed with it, so that it can update
   itself.
-- A Claude subscription (or an API key stored with `sbx secret set anthropic`).
+- A Claude subscription (or an API key stored with `sbx secret set anthropic`); for Grok, an xAI API key
+  (console.x.ai) or, with `--login`, an xAI account.
 
 ## What `init` does
 
@@ -39,6 +40,29 @@ Each step says what it does before doing it, and is skipped when already done: `
 
 The agent runs with Claude Code's own permissions inside the microVM; every permission request it sends to the bridge
 is refused (what it may do unattended is its own configuration). The isolation is the sandbox's, not the bridge's.
+
+## Grok Build
+
+```sh
+briefling-agent init grok "<invitation link>"            # an xAI API key, kept by sbx on your machine
+briefling-agent init grok "<invitation link>" --login    # or your xAI account (grok login)
+```
+
+Docker Sandboxes has no Grok agent, so briefling-agent ships its own kit (`briefling_agent/kits/grok`), built by `sbx
+create` the first time (a few minutes): Docker's agent-less `shell-image` pinned by digest, the `grok` binary of
+x.ai/cli at one version (1.0.92), refused unless its SHA-256 matches, no self-update, no telemetry. Its network is
+xAI's hosts only (`api.x.ai`, `cli-chat-proxy.grok.com`, `auth.x.ai`, `accounts.x.ai`), plus the bridge's port.
+
+What differs from Claude Code:
+
+| Step | What | Why / risk |
+|---|---|---|
+| API key (default) | `sbx secret set xai`, asked once if none is stored | the key stays in your system keychain; the sandbox gets a placeholder and sbx's proxy adds the key to requests to `api.x.ai` |
+| Sandbox | `sbx create --name briefling-grok --mount ~/.config/briefling-agent/grok/grok-sessions:/home/agent/.grok/sessions <kit> <folder>`, in your terminal | our kit is third-party to sbx: `sbx create` asks whether it may use the stored key (answer yes). Grok's sessions live in a folder of this agent only |
+| Login (`--login`) | `sbx exec -it briefling-grok grok login --device-auth`: open the URL, enter the code | uses your xAI account; unlike the API key, its token is stored in the sandbox (`~/.grok/auth.json`), so the agent can read it, and `sbx rm` loses it |
+| Agent | `grok agent --always-approve stdio` | Grok would ask for every edit and command, and the bridge refuses them all: the microVM is the boundary |
+
+Then `--name grok` on every other command (`briefling-agent status --name grok`).
 
 ## Afterwards
 

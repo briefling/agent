@@ -81,7 +81,9 @@ MCP_HOST = "host.docker.internal"  # what the agent in the microVM dials; the sb
 CONNECT_TIMEOUT_S = 120
 NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$")
 
-# One entry per agent kind. v1: Claude Code only (kit sbx/claude-acp, the ACP adapter over the claude workload).
+KITS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kits")  # our own kits, shipped in the package
+
+# One entry per agent kind: Claude Code (kit sbx/claude-acp over sbx's claude workload) and Grok Build (our kit).
 AGENTS: Dict[str, Dict[str, object]] = {
     "claude": {
         "workload": "claude",
@@ -95,6 +97,25 @@ AGENTS: Dict[str, Dict[str, object]] = {
         # /login stores the subscription's tokens on the host; the VM gets placeholders in this file.
         "logged_in": 'test -s "$HOME/.claude/.credentials.json"',
         "login_help": "Claude Code opens: type /login, finish the login in your browser, then type /exit.",
+    },
+    # sbx has no Grok workload: briefling_agent/kits/grok builds one (pinned base image and grok binary, xAI hosts
+    # only). --always-approve: grok asks for every edit and command otherwise, and the bridge refuses them all; the
+    # microVM is the boundary, as for Claude Code in its sandbox.
+    "grok": {
+        "workload": os.path.join(KITS, "grok"),
+        "kits": [],
+        "acp": ["grok", "agent", "--always-approve", "stdio"],
+        "skills": "/home/agent/.grok/skills",
+        "history": "/home/agent/.grok/sessions",
+        "history_name": "grok-sessions",
+        # Default sign-in: an xAI API key kept by sbx on this machine (the kit injects it for api.x.ai). A third-party
+        # kit needs the user's consent to use it, asked by `sbx create`: hence a create in the terminal.
+        "secret": "xai",
+        "approve": True,
+        # --login instead: `grok login` in the VM (subscription); its token then lives in the VM (~/.grok/auth.json)
+        "logged_in": 'test -s "$HOME/.grok/auth.json"',
+        "login": ["grok", "login", "--device-auth"],
+        "login_help": "Grok prints a URL and a code: open the URL in a browser, enter the code and sign in.",
     },
 }
 
@@ -180,6 +201,16 @@ def find_sbx() -> str:
 
 def sandboxes(sbx: str) -> List[str]:
     return [line.strip() for line in run([sbx, "ls", "-q"]).stdout.splitlines() if line.strip()]
+
+
+def secret_stored(sbx: str, service: str) -> bool:
+    """`sbx secret ls` names the services that have a stored secret; matched as a whole word."""
+    out = run([sbx, "secret", "ls"], check=False).stdout
+    return re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(service), out) is not None
+
+
+def tty() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
 
 
 def free_port() -> int:
@@ -313,6 +344,8 @@ def cmd_init(a: argparse.Namespace) -> int:
     if conf and conf.get("agent") != a.agent:
         raise Fail(f"agent {name!r} already exists as {conf.get('agent')!r}: pick another --name")
     agent = AGENTS[a.agent]
+    if a.login and not agent.get("secret"):
+        raise Fail(f"--login is for agents signed in with an API key by default (grok); {a.agent} always logs in")
     adir = agent_dir(name)
     private_dir(adir)
     env = os.path.join(adir, "bridge.env")
@@ -337,8 +370,26 @@ def cmd_init(a: argparse.Namespace) -> int:
             "workspace": workspace, "port": int(a.port or conf.get("port") or free_port()), "sbx": sbx,
             "bridge": bridge, "env": env, "log": os.path.join(adir, "bridge.log"),
             "path": os.environ.get("PATH", "/usr/bin:/bin")}
+    if agent.get("secret"):
+        conf["auth"] = "login" if a.login else str(conf.get("auth") or "api")
     save_conf(conf)
     sandbox = str(conf["sandbox"])
+    api_key = conf.get("auth") == "api"
+
+    if api_key:
+        service_name = str(agent["secret"])
+        step(f"API key ({service_name})", "Kept by sbx on this machine (your system keychain); the sandbox only gets a "
+             "placeholder, the proxy adds the key to its requests. --login signs in with an account instead.")
+        if secret_stored(sbx, service_name):
+            say("  already stored.")
+        else:
+            if not tty():
+                raise Fail(f"no {service_name} API key stored and this is not a terminal: run `sbx secret set "
+                           f"{service_name}` in a terminal, then init again")
+            subprocess.run([sbx, "secret", "set", service_name])
+            if not secret_stored(sbx, service_name):
+                raise Fail(f"no {service_name} API key stored: run `sbx secret set {service_name}`, then init again")
+            say("  stored.")
 
     step(f"Sandbox {sandbox}", f"A microVM for the agent. It sees {workspace} (its working folder)"
          + (f" and {skills} (its skills, read and written)" if skills else "") + " and nothing else of this machine; "
@@ -352,7 +403,7 @@ def cmd_init(a: argparse.Namespace) -> int:
                 f"folder), `sbx rm {sandbox}`, then init again: it gets a folder of its own.")
     else:
         kits = [x for k in agent["kits"] for x in ("--kit", k)]  # type: ignore[union-attr]
-        history = os.path.join(adir, "claude-history")
+        history = os.path.join(adir, str(agent.get("history_name") or "claude-history"))
         private_dir(history)
         mounts = ["--mount", f"{history}:{agent['history']}"]
         conf["history_dir"] = history
@@ -362,19 +413,35 @@ def cmd_init(a: argparse.Namespace) -> int:
             # agent's writes and show its skills to every sandbox
             os.makedirs(str(skills), mode=0o700, exist_ok=True)
             mounts += ["--skills", "off"]
-        run([sbx, "create", "--name", sandbox, *mounts, *kits, str(agent["workload"]), workspace]
-            + ([f"{skills}:{agent['skills']}"] if skills else []))
+        create = ([sbx, "create", "--name", sandbox, *mounts, *kits, str(agent["workload"]), workspace]
+                  + ([f"{skills}:{agent['skills']}"] if skills else []))
+        if agent.get("approve") and tty():
+            # our kit is third-party to sbx: it builds it (a few minutes the first time) and asks here whether the
+            # kit may use the stored key
+            say("  building the kit, then sbx asks whether it may use the stored key: answer yes.")
+            if subprocess.run(create).returncode != 0:
+                raise Fail(f"`sbx create` failed (its output above): run init again once fixed")
+        else:
+            run(create)
+            if agent.get("approve") and api_key:
+                say("  WARNING: not a terminal, so sbx could not ask whether the kit may use the key: it is withheld. "
+                    f"`sbx rm {sandbox}`, then init again in a terminal.")
         say("  created.")
 
-    step("Agent login", "Once. The real tokens stay on this machine; the sandbox only gets placeholders.")
-    if run([sbx, "exec", sandbox, "sh", "-c", str(agent["logged_in"])], check=False).returncode == 0:
+    if api_key:
+        pass  # signed in by the key above
+    elif run([sbx, "exec", sandbox, "sh", "-c", str(agent["logged_in"])], check=False).returncode == 0:
+        step("Agent login", "Once.")
         say("  already logged in.")
     else:
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            raise Fail(f"the agent is not logged in and this is not a terminal: run `sbx run --name {sandbox}` "
+        step("Agent login", "Once. " + ("Its token stays in the sandbox (lost with `sbx rm`)." if agent.get("login")
+                                        else "The real tokens stay on this machine; the sandbox only gets placeholders."))
+        login = [sbx, "exec", "-it", sandbox, *agent["login"]] if agent.get("login") else [sbx, "run", "--name", sandbox]  # type: ignore[misc]
+        if not tty():
+            raise Fail(f"the agent is not logged in and this is not a terminal: run `{' '.join(login)}` "
                        "in a terminal and log in, then run init again")
         say(f"  {agent['login_help']}")
-        subprocess.run([sbx, "run", "--name", sandbox])
+        subprocess.run(login)
         if run([sbx, "exec", sandbox, "sh", "-c", str(agent["logged_in"])], check=False).returncode != 0:
             raise Fail("still not logged in: run init again and complete the login")
         say("  logged in.")
@@ -490,6 +557,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     i.add_argument("--workspace", help="the folder the agent works in (default ~/briefling-agent/<name>)")
     i.add_argument("--port", type=int, help="local port of briefling's tools (default: a free one)")
     i.add_argument("--force", action="store_true", help="join again with a new link")
+    i.add_argument("--login", action="store_true", help="grok: sign in with your xAI account (grok login) instead of "
+                   "an API key stored with sbx")
     i.add_argument("--skills-dir", help="a folder of this machine for the agent's own skills, mounted read-write "
                    "(default: sbx's shared store, read-only); set when the sandbox is created")
     for c, h in (("start", "start the service"), ("stop", "stop the service (and keep it stopped at login)"),

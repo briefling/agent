@@ -1,0 +1,35 @@
+# syntax=docker/sandbox-kit:3
+# Grok Build for briefling-agent (the Dockerfile next to this file says how the binary is pinned).
+schemaVersion: "3"
+kind: workload
+displayName: Grok Build (briefling-agent)
+description: xAI's Grok Build CLI, run over ACP by briefling-agent's bridge
+
+provides: ["grok@1.0.92"]
+
+capabilities:
+  - type: com.docker.sandbox/sbx@1
+  # xAI only: the API (API key), the CLI's proxy and sign-in (`grok login --device-auth`). briefling's tools come
+  # through localhost:<port>, a rule init adds for this sandbox only.
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      runtime:
+        allow:
+          - api.x.ai:443
+          - cli-chat-proxy.grok.com:443
+          - auth.x.ai:443
+          - accounts.x.ai:443
+  # Default sign-in: the key stored on the host (`sbx secret set xai`); the VM only gets a placeholder, the proxy adds
+  # the real key to requests to api.x.ai.
+  - type: com.docker.sandbox/credential@1
+    description: xAI API key (sbx secret set xai)
+    config:
+      service: xai
+      phase: runtime
+      apiKey:
+        name: XAI_API_KEY
+        proxyManaged: true
+        inject:
+          - domain: api.x.ai
+            header: Authorization
+            format: "Bearer %s"
